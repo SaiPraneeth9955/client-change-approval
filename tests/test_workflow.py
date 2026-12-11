@@ -1,0 +1,366 @@
+"""HTTP, OAuth, MCP and browser acceptance checks against a disposable PostgreSQL database."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+ROOT = Path(__file__).resolve().parents[1]
+CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+
+
+class Workflow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.admin_dsn = os.environ["TEST_DATABASE_URL"]
+        cls.database = "cca_test_" + secrets.token_hex(8)
+        cls.dsn = make_conninfo(cls.admin_dsn, dbname=cls.database)
+        with psycopg.connect(cls.admin_dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(cls.database)))
+        cls.addClassCleanup(cls.drop_database)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            cls.port = sock.getsockname()[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.password = secrets.token_hex(32)
+        cls.key = secrets.token_hex(32)
+        cls.log = tempfile.TemporaryFile(mode="w+")
+        cls.addClassCleanup(cls.log.close)
+        cls.server = None
+        cls.addClassCleanup(cls.stop)
+        cls.start()
+
+    @classmethod
+    def drop_database(cls):
+        with psycopg.connect(cls.admin_dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(cls.database)))
+
+    @classmethod
+    def start(cls, **overrides):
+        settings = os.environ | {
+            "DATABASE_URL": cls.dsn, "WORKSPACE_PASSWORD": cls.password, "MCP_TOKEN": cls.key,
+            "PUBLIC_BASE_URL": cls.base,
+        }
+        settings.update(overrides)
+        cls.server = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app:app", "--host", "127.0.0.1",
+             "--port", str(cls.port), "--no-access-log"],
+            cwd=ROOT, env=settings, stdout=cls.log, stderr=subprocess.STDOUT,
+        )
+        for _ in range(100):
+            if cls.server.poll() is not None:
+                break
+            try:
+                result = httpx.get(cls.base + "/health", trust_env=False, timeout=1)
+                if result.is_success and result.json()["database"] == "connected":
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(.1)
+        cls.log.seek(0)
+        raise RuntimeError(cls.log.read())
+
+    @classmethod
+    def stop(cls):
+        if cls.server is not None and cls.server.poll() is None:
+            cls.server.terminate()
+            try:
+                cls.server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                cls.server.kill()
+                cls.server.wait()
+
+    def setUp(self):
+        self.agency = httpx.Client(base_url=self.base, trust_env=False)
+        self.client = httpx.Client(base_url=self.base, trust_env=False)
+        self.addCleanup(self.agency.close)
+        self.addCleanup(self.client.close)
+
+    def data(self, response, expected=200):
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
+
+    def login(self):
+        self.data(self.agency.post("/api/login", json={"password": self.password}))
+
+    def rpc(self, method, arguments, key=None):
+        response = self.client.post("/mcp", headers={
+            "Accept": "application/json, text/event-stream",
+            "Authorization": "Bearer " + (key or self.key),
+        }, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": arguments})
+        reply = self.data(response)
+        self.assertNotIn("error", reply)
+        return reply["result"]
+
+    def call(self, tool, arguments, *, error=None, key=None):
+        result = self.rpc("tools/call", {"name": tool, "arguments": arguments}, key)
+        if error:
+            self.assertTrue(result["isError"], result)
+            self.assertIn(error, result["content"][0]["text"])
+            return None
+        self.assertFalse(result.get("isError"), result)
+        if "structuredContent" in result:
+            return result["structuredContent"]
+        return json.loads(result["content"][0]["text"])
+
+    def fixture(self):
+        return {
+            "project_code": "DEMO-01", "scope_version": 1, "request_ref": secrets.token_hex(12),
+            "title": "CSV export", "request_text": "Client asked for a reporting export.",
+            "clause_id": "2.3", "rationale": "CSV exports are outside the signed scope.",
+            "deliverables": "Export filtered reporting rows.", "hours": 12, "rate_code": "DEV-USD", "days": 2,
+        }
+
+    def draft(self, draft=None):
+        return self.call("create_change_draft", {"draft": draft or self.fixture()})
+
+    def edit(self, order, hours=10):
+        return self.agency.put(f"/api/orders/{order['id']}", json={
+            "revision": order["revision"], "title": "CSV export",
+            "deliverables": "Export date, customer, status and totals.", "hours": hours, "days": 2,
+        })
+
+    def share(self, order):
+        changed = self.data(self.agency.post(f"/api/orders/{order['id']}/share", json={"revision": order["revision"]}))
+        parts = urlsplit(changed["review_url"])
+        self.assertEqual(parts.path, "/review")
+        self.assertTrue(parts.fragment)
+        return changed, {"Authorization": "Bearer " + parts.fragment}
+
+    def test_mcp_contract_and_workspace_auth(self):
+        self.assertEqual(self.client.get("/api/workspace").status_code, 401)
+        response = self.client.post("/mcp")
+        self.assertEqual(response.status_code, 401)
+        self.assertIn("oauth-protected-resource", response.headers["www-authenticate"])
+        self.assertEqual(self.client.post("/api/login", json={"password": "incorrect"}).status_code, 401)
+        oversized_secret = "sensitive-" * 60
+        bad_login = self.client.post("/api/login", json={"password": oversized_secret})
+        self.assertEqual(bad_login.status_code, 422)
+        self.assertNotIn(oversized_secret, bad_login.text)
+        self.assertEqual(self.client.post("/api/login", json={"password": self.password},
+                                          headers={"Origin": "https://other.example"}).status_code, 403)
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                "clientInfo": {"name": "acceptance", "version": "1.0"}})
+        tools = self.rpc("tools/list", {})["tools"]
+        self.assertEqual({tool["name"] for tool in tools}, {"get_active_scope", "create_change_draft"})
+        scope = self.call("get_active_scope", {"project_code": "DEMO-01"})
+        self.assertIn("CSV exports", scope["clauses"]["2.3"])
+        self.assertEqual(scope["rate_cents"], 10000)
+        invalid = [(dict(scope_version=2), "Scope has changed"), (dict(clause_id="9.9"), "Unknown scope"),
+                   (dict(hours=-1), "hours"), (dict(hours=1.5), "hours"), (dict(days=-1), "days"),
+                   (dict(rate_code="OTHER"), "rate_code")]
+        for override, expected in invalid:
+            with self.subTest(override=override):
+                self.call("create_change_draft", {"draft": self.fixture() | override}, error=expected)
+        self.login()
+        self.data(self.agency.get("/api/workspace"))
+        self.data(self.agency.post("/api/logout"))
+        self.assertEqual(self.agency.get("/api/workspace").status_code, 401)
+
+    def test_idempotent_edit_approval_and_restart(self):
+        self.login()
+        fixture = self.fixture()
+        with ThreadPoolExecutor(2) as pool:
+            copies = list(pool.map(self.draft, [fixture, fixture]))
+        first, second = sorted(copies, key=lambda item: not item["created"])
+        self.assertEqual(first["id"], second["id"])
+        self.assertTrue(first["created"])
+        self.assertFalse(second["created"])
+        self.assertEqual(first["amount_cents"], 120000)
+        edited = self.data(self.edit(first))
+        self.assertEqual(edited["amount_cents"], 100000)
+        self.assertEqual(self.edit(first).status_code, 409)
+        self.assertFalse(self.draft(fixture)["created"])
+        self.call("create_change_draft", {"draft": fixture | {"hours": 9}}, error="already used")
+        self.stop()
+        self.start()
+        record = self.data(self.agency.get(f"/api/orders/{first['id']}"))
+        self.assertEqual(record["revision"], edited["revision"])
+        self.assertEqual(record["deliverables"], edited["deliverables"])
+        shared, review = self.share(record)
+        self.assertEqual(self.edit(shared).status_code, 409)
+        visible = self.data(self.client.get("/api/review", headers=review))
+        self.assertEqual(visible["amount_cents"], 100000)
+        self.assertEqual(self.client.get("/api/review").status_code, 404)
+        legacy_token = review["Authorization"].removeprefix("Bearer ")
+        self.assertEqual(self.data(self.client.get("/api/review/" + legacy_token)), visible)
+        self.assertTrue({"rate_cents", "request_text", "rationale", "events", "request_fingerprint"}.isdisjoint(visible))
+        payload = {"revision": shared["revision"], "decision": "approved", "name": "Demo Client"}
+        self.assertEqual(self.client.post("/api/review/decision", headers=review, json=payload | {"revision": 1}).status_code, 409)
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(lambda _: self.client.post("/api/review/decision", headers=review, json=payload).status_code, range(2)))
+        self.assertEqual(sorted(outcomes), [200, 409])
+        self.assertEqual(self.client.post("/api/review/decision", headers=review, json=payload).status_code, 409)
+        detail = self.data(self.agency.get(f"/api/orders/{first['id']}"))
+        self.assertEqual(detail["status"], "approved")
+        self.assertEqual([event["action"] for event in detail["events"]].count("Client approved"), 1)
+
+    def test_reopened_and_expired_links(self):
+        self.login()
+        order, review = self.share(self.draft())
+        self.data(self.client.post("/api/review/decision", headers=review, json={
+            "revision": order["revision"], "decision": "changes_requested", "name": "Demo Client", "note": "Only settled rows.",
+        }))
+        reopened = self.data(self.agency.post(f"/api/orders/{order['id']}/withdraw", json={"revision": order["revision"]}))
+        self.assertEqual(self.client.get("/api/review", headers=review).status_code, 404)
+        renewed, current_review = self.share(reopened)
+        self.assertNotEqual(review, current_review)
+        with psycopg.connect(self.dsn) as connection:
+            connection.execute("UPDATE change_orders SET expires_at=now() - interval '1 second' WHERE id=%s", (renewed["id"],))
+        self.assertEqual(self.client.get("/api/review", headers=current_review).status_code, 404)
+        self.assertEqual(self.client.post("/api/review/decision", headers=current_review, json={
+            "revision": renewed["revision"], "decision": "approved", "name": "Demo Client",
+        }).status_code, 404)
+
+    def test_oauth_pkce_token_rotation_and_revocation(self):
+        protected = self.data(self.client.get("/.well-known/oauth-protected-resource/mcp"))
+        self.assertEqual(protected["resource"], self.base + "/mcp")
+        metadata = self.data(self.client.get("/.well-known/oauth-authorization-server"))
+        self.assertEqual(metadata["issuer"], self.base + "/")
+        registration = {
+            "redirect_uris": [CALLBACK], "token_endpoint_auth_method": "client_secret_post",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        }
+        self.assertEqual(self.client.post("/register", json=registration | {
+            "redirect_uris": ["https://other.example/callback"],
+        }).status_code, 400)
+        registered = self.data(self.client.post("/register", json=registration), 201)
+        credentials = {k: registered[k] for k in ("client_id", "client_secret")}
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        pending = self.client.get("/authorize", params={
+            "response_type": "code", "client_id": credentials["client_id"], "redirect_uri": CALLBACK,
+            "scope": "changes:draft", "code_challenge_method": "S256", "code_challenge": challenge,
+            "state": "test-state", "resource": self.base + "/mcp",
+        })
+        self.assertEqual(pending.status_code, 302, pending.text)
+        request_id = parse_qs(urlsplit(pending.headers["location"]).query)["request"][0]
+        approval = {"request_id": request_id, "key": self.key}
+        self.assertEqual(self.client.post("/connector/authorize", json=approval | {"key": "wrong"}).status_code, 401)
+        granted = self.data(self.client.post("/connector/authorize", json=approval))
+        self.assertEqual(self.client.post("/connector/authorize", json=approval).status_code, 410)
+        callback = urlsplit(granted["redirect"])
+        self.assertEqual(callback.hostname, "claude.ai")
+        query = parse_qs(callback.query)
+        self.assertEqual(query["state"], ["test-state"])
+        exchange = {
+            **credentials, "grant_type": "authorization_code", "code": query["code"][0],
+            "redirect_uri": CALLBACK, "code_verifier": verifier,
+        }
+        self.assertEqual(self.client.post("/token", data=exchange | {"code_verifier": "x" * 64}).status_code, 400)
+        self.stop()
+        self.start()
+        token = self.data(self.client.post("/token", data=exchange))
+        self.assertEqual(self.client.post("/token", data=exchange).status_code, 400)
+        result = self.call("create_change_draft", {"draft": self.fixture()}, key=token["access_token"])
+        self.assertTrue(result["created"])
+        refresh = {**credentials, "grant_type": "refresh_token", "refresh_token": token["refresh_token"]}
+        new_token = self.data(self.client.post("/token", data=refresh))
+        self.assertEqual(self.client.post("/token", data=refresh).status_code, 400)
+        self.assertNotEqual(new_token["access_token"], token["access_token"])
+        self.assertEqual(self.client.post("/revoke", data={**credentials, "token": new_token["access_token"]}).status_code, 200)
+        response = self.client.post("/mcp", headers={"Authorization": "Bearer " + new_token["access_token"]})
+        self.assertEqual(response.status_code, 401)
+
+    def test_vercel_production_origin(self):
+        production = "changes.example"
+        origin = "https://" + production
+        self.stop()
+        self.start(
+            PUBLIC_BASE_URL="", VERCEL="1", VERCEL_ENV="production",
+            VERCEL_PROJECT_PRODUCTION_URL=production, VERCEL_URL="immutable-preview.example",
+        )
+        try:
+            headers = {"Host": production, "Origin": origin}
+            metadata = self.data(self.client.get("/.well-known/oauth-protected-resource/mcp", headers=headers))
+            self.assertEqual(metadata["resource"], origin + "/mcp")
+            issuer = self.data(self.client.get("/.well-known/oauth-authorization-server", headers=headers))
+            self.assertEqual(issuer["issuer"].rstrip("/"), origin)
+            login = self.client.post("/api/login", headers=headers, json={"password": self.password})
+            self.data(login)
+            self.assertIn("Secure", login.headers["set-cookie"])
+            login_from_preview = self.client.post(
+                "/api/login", headers=headers | {"Origin": "https://immutable-preview.example"},
+                json={"password": self.password},
+            )
+            self.assertEqual(login_from_preview.status_code, 403)
+            rejected = self.client.post("/mcp", headers=headers | {"Authorization": "Bearer " + self.key})
+            self.assertEqual(rejected.status_code, 401)
+            self.assertIn(origin + "/.well-known/oauth-protected-resource/mcp", rejected.headers["www-authenticate"])
+            for path in ("/workspace", "/review", "/assets/style.css", "/assets/review.js"):
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 200, path)
+        finally:
+            self.stop()
+            self.start()
+
+    def test_browser_demo(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        draft = self.draft()
+        errors = []
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+            agency = browser.new_context(viewport={"width": 1440, "height": 960})
+            page = agency.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(draft["draft_url"])
+            page.get_by_label("Workspace password").fill(self.password)
+            page.get_by_role("button", name="Sign in").click()
+            expect(page.get_by_role("heading", name="Northstar Customer Portal")).to_be_visible()
+            expect(page.locator("#detail")).to_contain_text("$1,200.00")
+            page.get_by_label("Estimated hours").fill("10")
+            page.get_by_label("Deliverables", exact=True).fill("Export date, customer, status and totals.")
+            expect(page.get_by_role("button", name="Share saved revision")).to_be_disabled()
+            page.get_by_role("button", name="Save changes").click()
+            expect(page.locator("#notice")).to_have_text("Changes saved.")
+            page.reload()
+            expect(page.locator("#detail")).to_contain_text("$1,000.00")
+            expect(page.get_by_label("Estimated hours")).to_have_value("10")
+            page.get_by_role("button", name="Share saved revision").click()
+            expect(page.get_by_label("Client review link")).to_be_visible()
+            review_link = page.get_by_label("Client review link").input_value()
+            reviewer = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+            review = reviewer.new_page()
+            review.on("pageerror", lambda error: errors.append(str(error)))
+            review.goto(review_link)
+            expect(review.get_by_text("$1,000.00")).to_be_visible()
+            expect(review.get_by_text("Export date, customer, status and totals.")).to_be_visible()
+            screenshots = os.getenv("SCREENSHOT_DIR")
+            if screenshots:
+                target = Path(screenshots)
+                target.mkdir(parents=True, exist_ok=True)
+                mask = [page.get_by_label("Client review link")]
+                page.screenshot(path=target / "workspace-desktop.png", full_page=True, mask=mask, mask_color="#d6e1de")
+                review.screenshot(path=target / "client-review-mobile.png", full_page=True)
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.screenshot(path=target / "workspace-mobile.png", full_page=True, mask=mask, mask_color="#d6e1de")
+            review.get_by_label("Your name").fill("Demo Client")
+            review.get_by_role("button", name="Approve this revision").click()
+            expect(review.get_by_text("Approved by Demo Client")).to_be_visible()
+            page.get_by_role("button", name="Refresh").click()
+            expect(page.locator("#detail")).to_contain_text("Client approved")
+            expect(page.locator("#approved-total")).to_have_text("$1,000.00")
+            self.assertEqual(reviewer.request.get(self.base + "/api/workspace").status, 401)
+            for tab in (page, review):
+                self.assertTrue(tab.evaluate("document.documentElement.scrollWidth === innerWidth"))
+            self.assertFalse(errors)
+            browser.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
