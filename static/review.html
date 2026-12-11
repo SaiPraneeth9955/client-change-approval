@@ -3,29 +3,37 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#14282e">
+  <meta name="theme-color" content="#142727">
   <title>Client review · Client Change Approval</title>
   <link rel="stylesheet" href="/assets/style.css">
   <script type="module" src="/assets/review.js"></script>
 </head>
-<body>
-  <header class="top"><div class="bar"><span class="brand"><span class="mark" aria-hidden="true">✓</span> Client Change Approval</span></div></header>
+<body class="client">
+  <header class="top"><div class="bar"><span class="brand"><span class="mark" aria-hidden="true">✓</span> Client Change Approval</span><span class="demo-label">Synthetic demo</span></div></header>
   <main class="shell review">
-    <p id="notice" role="status" aria-live="polite">Loading shared revision…</p>
-    <article class="panel" id="review" hidden>
-      <p class="eyebrow" id="reference"></p>
-      <h1 id="title"></h1><p id="project"></p>
-      <dl class="facts"><div><dt>Fixed fee</dt><dd id="amount"></dd></div><div><dt>Schedule impact</dt><dd id="schedule"></dd></div><div><dt>Status</dt><dd id="status"></dd></div></dl>
-      <h2>Deliverables</h2><p class="preserve" id="deliverables"></p>
-      <div id="decision" hidden></div>
-      <form id="decision-form" hidden>
-        <h2>Record your decision</h2>
-        <p>Your decision applies to the fee, deliverables, and schedule shown for this revision.</p>
-        <label for="name">Your name</label><input id="name" name="name" autocomplete="name" required minlength="2" maxlength="120">
-        <label for="note">Note (optional)</label><textarea id="note" name="note" rows="3" maxlength="1000"></textarea>
-        <div class="actions"><button class="primary" name="decision" value="approved">Approve this revision</button><button name="decision" value="changes_requested">Request changes</button></div>
-        <small>This records a decision for the shared revision.</small>
-      </form>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <section class="panel review-unavailable" id="review-loading"><h1>Client review</h1><p>Loading shared revision…</p></section>
+    <article class="panel review-card" id="review" hidden>
+      <header class="review-heading">
+        <div><p class="eyebrow" id="reference"></p><h1 id="title"></h1><p id="project"></p></div>
+        <span id="status" class="status"></span>
+      </header>
+      <div class="review-grid">
+        <section class="review-terms" aria-labelledby="terms-title">
+          <dl class="facts"><div><dt>Fixed fee</dt><dd id="amount"></dd></div><div><dt>Schedule impact</dt><dd id="schedule"></dd></div></dl>
+          <h2 id="terms-title">Deliverables</h2><p class="preserve" id="deliverables"></p>
+        </section>
+        <div class="review-response">
+          <section id="decision" class="decision-receipt" tabindex="-1" hidden></section>
+          <form id="decision-form" hidden>
+            <h2>Record your decision</h2>
+            <p>This applies to the fee, deliverables, and schedule in revision <span id="decision-revision"></span>.</p>
+            <label for="name">Your name</label><input id="name" name="name" autocomplete="name" required minlength="2" maxlength="120">
+            <details class="optional-note"><summary>Add a note <span>Optional</span></summary><label class="sr-only" for="note">Note (optional)</label><textarea id="note" name="note" rows="2" maxlength="1000"></textarea></details>
+            <div class="actions"><button class="primary" name="decision" value="approved">Approve this revision</button><button name="decision" value="changes_requested">Request changes</button></div>
+          </form>
+        </div>
+      </div>
     </article>
   </main>
 </body>

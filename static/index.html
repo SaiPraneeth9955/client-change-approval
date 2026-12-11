@@ -3,34 +3,63 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#14282e">
+  <meta name="theme-color" content="#142727">
   <title>Workspace · Client Change Approval</title>
   <link rel="stylesheet" href="/assets/style.css">
   <script type="module" src="/assets/workspace.js"></script>
 </head>
-<body>
-  <header class="top"><div class="bar"><a class="brand" href="/workspace"><span class="mark" aria-hidden="true">✓</span> Client Change Approval</a><button type="button" class="quiet" id="logout" hidden>Sign out</button></div></header>
-  <main class="shell" id="main">
+<body class="agency">
+  <a class="skip" href="#main">Skip to workspace</a>
+  <header class="top">
+    <div class="bar">
+      <span class="brand"><span class="mark" aria-hidden="true">✓</span> Client Change Approval</span>
+      <div class="top-actions"><span class="demo-label">Synthetic demo</span><button type="button" class="quiet" id="logout" hidden>Sign out</button></div>
+    </div>
+  </header>
+  <main class="shell" id="main" tabindex="-1">
     <p id="notice" role="status" aria-live="polite"></p>
+    <p id="loading">Loading workspace…</p>
     <section class="panel entrance" id="login" hidden>
       <p class="eyebrow">Agency workspace</p>
       <h1>Sign in</h1>
-      <p>Use your demo workspace password to review change orders.</p>
-      <form id="login-form"><label for="password">Workspace password</label><input id="password" name="password" type="password" maxlength="512" autocomplete="current-password" required><button class="primary">Sign in</button></form>
+      <p>Review Claude-created drafts, prepare revisions, and track client decisions.</p>
+      <form id="login-form">
+        <label for="password">Workspace password</label>
+        <input id="password" name="password" type="password" maxlength="512" autocomplete="current-password" required>
+        <button class="primary">Sign in</button>
+      </form>
+      <p class="entrance-note">Clients use their private review link to open a shared revision.</p>
     </section>
     <div id="workspace" hidden>
-      <header class="hero">
+      <header class="project-heading">
         <div><p class="eyebrow" id="project-code"></p><h1 id="project-title"></h1><p id="project-client"></p></div>
-        <div class="metric"><span>Approved to bill</span><strong id="approved-total"></strong><small>Total across approved change orders</small></div>
+        <div class="metric"><div><span>Approved to bill</span><small>Client approval only · No payments tracked</small></div><strong id="approved-total"></strong></div>
       </header>
       <div class="board">
-        <aside class="rail">
-          <section class="panel"><div class="heading-row"><h2>Change orders</h2><button type="button" class="quiet" id="refresh">Refresh</button></div><ul class="orders" id="orders"></ul><p id="empty-orders">Create a draft through the Claude connector, then refresh this list.</p></section>
-          <section class="panel scope"><h2>Agreed scope</h2><p id="scope-meta"></p><dl id="clauses"></dl></section>
-        </aside>
+        <nav class="panel queue" aria-label="Change orders">
+          <div class="queue-heading"><h2>Change orders</h2><span id="order-count" class="count"></span></div>
+          <div class="queue-tools">
+            <label class="sr-only" for="order-search">Find a change order</label>
+            <input id="order-search" placeholder="Find by title or ID" type="search" autocomplete="off" disabled>
+            <button type="button" class="quiet" id="refresh">Refresh</button>
+          </div>
+          <ul class="orders" id="orders"></ul>
+          <p class="queue-note" id="empty-orders" hidden>New drafts appear here.</p>
+          <p class="queue-note" id="no-results" role="status" hidden>No matching change orders.</p>
+        </nav>
         <section class="panel detail" id="detail" aria-labelledby="detail-title">
-          <p class="eyebrow">Change order</p><h2 id="detail-title">Select a change order</h2><div id="detail-body"></div>
+          <header class="detail-heading">
+            <div><p class="eyebrow" id="order-ref" hidden></p><h2 id="detail-title" tabindex="-1">Change order</h2></div>
+            <div id="order-status"></div>
+          </header>
+          <div id="progress"></div>
+          <div id="detail-body"></div>
         </section>
+        <aside class="context" aria-label="Scope and activity">
+          <section class="panel" id="evidence" hidden></section>
+          <section class="panel" id="activity" hidden></section>
+          <details class="panel scope"><summary>Agreed scope <span id="scope-meta"></span></summary><dl id="clauses"></dl></details>
+        </aside>
       </div>
     </div>
   </main>
