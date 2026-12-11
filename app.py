@@ -7,8 +7,10 @@ from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request, HTTPException
+from starlette.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -27,8 +29,23 @@ MCP_TOKEN = os.environ["MCP_TOKEN"]
 if min(len(PASSWORD), len(MCP_TOKEN)) < 20 or PASSWORD == MCP_TOKEN:
     raise RuntimeError("Use distinct strong application credentials")
 COOKIE = "cca_session"
-HOST = os.getenv("RENDER_EXTERNAL_HOSTNAME", "localhost")
-PUBLIC_URL = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000").rstrip("/")
+
+def public_origin():
+    origin = os.getenv("PUBLIC_BASE_URL")
+    if not origin and os.getenv("VERCEL"):
+        production_host = os.getenv("VERCEL_PROJECT_PRODUCTION_URL")
+        if not production_host:
+            raise RuntimeError("Set PUBLIC_BASE_URL or expose Vercel system environment variables.")
+        origin = f"https://{production_host}"
+    origin = (origin or "http://127.0.0.1:3000").rstrip("/")
+    url = urlsplit(origin)
+    local = url.scheme == "http" and url.hostname in {"127.0.0.1", "localhost"} and not os.getenv("VERCEL")
+    if (url.scheme != "https" and not local) or not url.hostname or url.username is not None or url.path or url.query or url.fragment:
+        raise RuntimeError("PUBLIC_BASE_URL must be a single HTTPS origin or a local HTTP origin.")
+    return origin
+
+PUBLIC_URL = public_origin()
+HOST = urlsplit(PUBLIC_URL).netloc
 PROJECT = "DEMO-01"
 SCOPE_VERSION = 1
 CLAUSES = {
@@ -42,7 +59,7 @@ CURRENCY = "USD"
 
 @contextmanager
 def db():
-    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10, prepare_threshold=None) as conn:
         yield conn
 
 connector = ConnectorAuth(
@@ -115,7 +132,7 @@ def present(c, r, full=False):
     out["amount_cents"] = r["hours"] * r["rate_cents"]
     out["currency"] = CURRENCY
     out["clause_text"] = CLAUSES.get(r["clause_id"], "")
-    out["review_url"] = PUBLIC_URL + "/review/" + token if token else None
+    out["review_url"] = PUBLIC_URL + "/review#" + token if token else None
     if full:
         out["events"] = c.execute("SELECT revision,action,actor,detail,created_at FROM change_events WHERE change_id=%s ORDER BY id DESC", (r["id"],)).fetchall()
     return out
@@ -226,7 +243,7 @@ mcp_app = mcp.streamable_http_app()
 
 @asynccontextmanager
 async def lifespan(app):
-    init()
+    await run_in_threadpool(init)
     async with mcp.session_manager.run():
         yield
 
@@ -271,6 +288,7 @@ def health():
 def page():
     return (ROOT/"static"/"index.html").read_text()
 
+@app.get("/review",response_class=HTMLResponse)
 @app.get("/review/{token}",response_class=HTMLResponse)
 def client_page():
     return (ROOT/"static"/"review.html").read_text()
@@ -368,6 +386,20 @@ def client_view(r):
 def get_review(token:str):
     with db() as c:
         return client_view(review_record(c,token))
+
+def review_credential(request: Request):
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(404, "Review link expired or invalid.")
+    return token
+
+@app.get("/api/review")
+def get_review_by_credential(request: Request):
+    return get_review(review_credential(request))
+
+@app.post("/api/review/decision")
+def decide_by_credential(request: Request, d: Decision):
+    return decide(review_credential(request), d)
 
 @app.post("/api/review/{token}/decision")
 def decide(token:str,d:Decision):

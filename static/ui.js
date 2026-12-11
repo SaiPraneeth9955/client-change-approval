@@ -26,10 +26,10 @@ export function notice(message = "", error = false) {
   byId("notice").classList.toggle("error", error);
 }
 
-export async function api(path, method = "GET", body) {
-  const options = { method };
+export async function api(path, method = "GET", body, headers = {}) {
+  const options = { method, headers: { ...headers } };
   if (body !== undefined) {
-    options.headers = { "Content-Type": "application/json" };
+    options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);

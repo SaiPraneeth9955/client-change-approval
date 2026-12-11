@@ -13,7 +13,9 @@
 
 ## Test evidence
 
-Five acceptance tests cover the Chromium flow, MCP authorization and contract validation, concurrent idempotency and approvals, a real application restart, expired and revoked links, and OAuth registration, PKCE, token rotation and revocation. Early checks found a browser selector that matched both the save notification and the live fee output, and an SDK revocation request missing the confidential client credentials. The suite now targets the save notification specifically and verifies revocation with the client credentials issued at registration.
+Six acceptance tests cover the Chromium flow, MCP authorization and contract validation, concurrent idempotency and approvals, a real application restart, expired and revoked links, OAuth registration, PKCE, token rotation and revocation, and canonical Vercel-origin behavior under a simulated production environment. Early checks found a browser selector that matched both the save notification and the live fee output, and an SDK revocation request missing the confidential client credentials. The suite now targets the save notification specifically and verifies revocation with the client credentials issued at registration.
+
+The official Vercel Python builder ran locally and produced one FastAPI function with all application HTML, CSS and JavaScript. Its framework route preserves the original request path, including the well-known OAuth paths. The production-origin test verifies HTTPS metadata, secure cookies, and rejection of the alternate preview origin. The live Vercel and Neon environment has yet to be exercised.
 
 ## Business case
 

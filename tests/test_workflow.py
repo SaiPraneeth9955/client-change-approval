@@ -51,11 +51,12 @@ class Workflow(unittest.TestCase):
             conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(cls.database)))
 
     @classmethod
-    def start(cls):
+    def start(cls, **overrides):
         settings = os.environ | {
             "DATABASE_URL": cls.dsn, "WORKSPACE_PASSWORD": cls.password, "MCP_TOKEN": cls.key,
-            "RENDER_EXTERNAL_URL": cls.base, "RENDER_EXTERNAL_HOSTNAME": "127.0.0.1",
+            "PUBLIC_BASE_URL": cls.base,
         }
+        settings.update(overrides)
         cls.server = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app:app", "--host", "127.0.0.1",
              "--port", str(cls.port), "--no-access-log"],
@@ -136,7 +137,10 @@ class Workflow(unittest.TestCase):
 
     def share(self, order):
         changed = self.data(self.agency.post(f"/api/orders/{order['id']}/share", json={"revision": order["revision"]}))
-        return changed, "/api" + urlsplit(changed["review_url"]).path
+        parts = urlsplit(changed["review_url"])
+        self.assertEqual(parts.path, "/review")
+        self.assertTrue(parts.fragment)
+        return changed, {"Authorization": "Bearer " + parts.fragment}
 
     def test_mcp_contract_and_workspace_auth(self):
         self.assertEqual(self.client.get("/api/workspace").status_code, 401)
@@ -190,15 +194,18 @@ class Workflow(unittest.TestCase):
         self.assertEqual(record["deliverables"], edited["deliverables"])
         shared, review = self.share(record)
         self.assertEqual(self.edit(shared).status_code, 409)
-        visible = self.data(self.client.get(review))
+        visible = self.data(self.client.get("/api/review", headers=review))
         self.assertEqual(visible["amount_cents"], 100000)
+        self.assertEqual(self.client.get("/api/review").status_code, 404)
+        legacy_token = review["Authorization"].removeprefix("Bearer ")
+        self.assertEqual(self.data(self.client.get("/api/review/" + legacy_token)), visible)
         self.assertTrue({"rate_cents", "request_text", "rationale", "events", "request_fingerprint"}.isdisjoint(visible))
         payload = {"revision": shared["revision"], "decision": "approved", "name": "Demo Client"}
-        self.assertEqual(self.client.post(review + "/decision", json=payload | {"revision": 1}).status_code, 409)
+        self.assertEqual(self.client.post("/api/review/decision", headers=review, json=payload | {"revision": 1}).status_code, 409)
         with ThreadPoolExecutor(2) as pool:
-            outcomes = list(pool.map(lambda _: self.client.post(review + "/decision", json=payload).status_code, range(2)))
+            outcomes = list(pool.map(lambda _: self.client.post("/api/review/decision", headers=review, json=payload).status_code, range(2)))
         self.assertEqual(sorted(outcomes), [200, 409])
-        self.assertEqual(self.client.post(review + "/decision", json=payload).status_code, 409)
+        self.assertEqual(self.client.post("/api/review/decision", headers=review, json=payload).status_code, 409)
         detail = self.data(self.agency.get(f"/api/orders/{first['id']}"))
         self.assertEqual(detail["status"], "approved")
         self.assertEqual([event["action"] for event in detail["events"]].count("Client approved"), 1)
@@ -206,17 +213,17 @@ class Workflow(unittest.TestCase):
     def test_reopened_and_expired_links(self):
         self.login()
         order, review = self.share(self.draft())
-        self.data(self.client.post(review + "/decision", json={
+        self.data(self.client.post("/api/review/decision", headers=review, json={
             "revision": order["revision"], "decision": "changes_requested", "name": "Demo Client", "note": "Only settled rows.",
         }))
         reopened = self.data(self.agency.post(f"/api/orders/{order['id']}/withdraw", json={"revision": order["revision"]}))
-        self.assertEqual(self.client.get(review).status_code, 404)
+        self.assertEqual(self.client.get("/api/review", headers=review).status_code, 404)
         renewed, current_review = self.share(reopened)
         self.assertNotEqual(review, current_review)
         with psycopg.connect(self.dsn) as connection:
             connection.execute("UPDATE change_orders SET expires_at=now() - interval '1 second' WHERE id=%s", (renewed["id"],))
-        self.assertEqual(self.client.get(current_review).status_code, 404)
-        self.assertEqual(self.client.post(current_review + "/decision", json={
+        self.assertEqual(self.client.get("/api/review", headers=current_review).status_code, 404)
+        self.assertEqual(self.client.post("/api/review/decision", headers=current_review, json={
             "revision": renewed["revision"], "decision": "approved", "name": "Demo Client",
         }).status_code, 404)
 
@@ -256,6 +263,8 @@ class Workflow(unittest.TestCase):
             "redirect_uri": CALLBACK, "code_verifier": verifier,
         }
         self.assertEqual(self.client.post("/token", data=exchange | {"code_verifier": "x" * 64}).status_code, 400)
+        self.stop()
+        self.start()
         token = self.data(self.client.post("/token", data=exchange))
         self.assertEqual(self.client.post("/token", data=exchange).status_code, 400)
         result = self.call("create_change_draft", {"draft": self.fixture()}, key=token["access_token"])
@@ -267,6 +276,37 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.client.post("/revoke", data={**credentials, "token": new_token["access_token"]}).status_code, 200)
         response = self.client.post("/mcp", headers={"Authorization": "Bearer " + new_token["access_token"]})
         self.assertEqual(response.status_code, 401)
+
+    def test_vercel_production_origin(self):
+        production = "changes.example"
+        origin = "https://" + production
+        self.stop()
+        self.start(
+            PUBLIC_BASE_URL="", VERCEL="1", VERCEL_ENV="production",
+            VERCEL_PROJECT_PRODUCTION_URL=production, VERCEL_URL="immutable-preview.example",
+        )
+        try:
+            headers = {"Host": production, "Origin": origin}
+            metadata = self.data(self.client.get("/.well-known/oauth-protected-resource/mcp", headers=headers))
+            self.assertEqual(metadata["resource"], origin + "/mcp")
+            issuer = self.data(self.client.get("/.well-known/oauth-authorization-server", headers=headers))
+            self.assertEqual(issuer["issuer"].rstrip("/"), origin)
+            login = self.client.post("/api/login", headers=headers, json={"password": self.password})
+            self.data(login)
+            self.assertIn("Secure", login.headers["set-cookie"])
+            login_from_preview = self.client.post(
+                "/api/login", headers=headers | {"Origin": "https://immutable-preview.example"},
+                json={"password": self.password},
+            )
+            self.assertEqual(login_from_preview.status_code, 403)
+            rejected = self.client.post("/mcp", headers=headers | {"Authorization": "Bearer " + self.key})
+            self.assertEqual(rejected.status_code, 401)
+            self.assertIn(origin + "/.well-known/oauth-protected-resource/mcp", rejected.headers["www-authenticate"])
+            for path in ("/workspace", "/review", "/assets/style.css", "/assets/review.js"):
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 200, path)
+        finally:
+            self.stop()
+            self.start()
 
     def test_browser_demo(self):
         from playwright.sync_api import expect, sync_playwright

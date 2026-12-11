@@ -11,7 +11,7 @@ Use Python 3.12 and PostgreSQL 17. Create a database for local development and s
 ```sh
 python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-export RENDER_EXTERNAL_URL=http://127.0.0.1:3000
+export PUBLIC_BASE_URL=http://127.0.0.1:3000
 .venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 3000 --no-access-log
 ```
 

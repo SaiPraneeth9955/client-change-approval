@@ -1,6 +1,8 @@
 import { api, byId, days, money, node, notice, run, statuses } from "./ui.js";
 
-const path = "/api" + location.pathname;
+const token = location.hash.slice(1) || location.pathname.split("/")[2];
+const path = "/api/review";
+const headers = { Authorization: "Bearer " + (token || "") };
 const form = byId("decision-form");
 let review;
 
@@ -31,11 +33,11 @@ form.addEventListener("submit", (event) => {
       const order = await api(path + "/decision", "POST", {
         revision: review.revision, decision: event.submitter.value,
         name: byId("name").value, note: byId("note").value,
-      });
+      }, headers);
       render(order);
       notice("Your decision has been recorded.");
     } catch (error) {
-      if (error.status === 409) render(await api(path));
+      if (error.status === 409) render(await api(path, "GET", undefined, headers));
       if (error.status === 404) byId("review").hidden = true;
       throw error;
     } finally {
@@ -44,6 +46,6 @@ form.addEventListener("submit", (event) => {
   });
 });
 run(null, async () => {
-  render(await api(path));
+  render(await api(path, "GET", undefined, headers));
   notice();
 });
