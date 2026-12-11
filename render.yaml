@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: client-change-approval
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --no-access-log
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: client-change-db
+          property: connectionString
+      - key: WORKSPACE_PASSWORD
+        generateValue: true
+      - key: MCP_TOKEN
+        generateValue: true
+databases:
+  - name: client-change-db
+    plan: free
+    region: singapore
+    ipAllowList: []
