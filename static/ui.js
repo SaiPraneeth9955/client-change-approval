@@ -21,6 +21,10 @@ export function node(tag, value, attributes = {}) {
   return element;
 }
 
+export function statusBadge(status) {
+  return node("span", statuses[status], { class: "status", "data-status": status });
+}
+
 export function notice(message = "", error = false) {
   byId("notice").textContent = message;
   byId("notice").classList.toggle("error", error);

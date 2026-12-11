@@ -197,10 +197,19 @@ class Workflow(unittest.TestCase):
         visible = self.data(self.client.get("/api/review", headers=review))
         self.assertEqual(visible["amount_cents"], 100000)
         self.assertEqual(self.client.get("/api/review").status_code, 404)
+        self.assertEqual(self.agency.get("/api/review").status_code, 404)
         legacy_token = review["Authorization"].removeprefix("Bearer ")
         self.assertEqual(self.data(self.client.get("/api/review/" + legacy_token)), visible)
         self.assertTrue({"rate_cents", "request_text", "rationale", "events", "request_fingerprint"}.isdisjoint(visible))
+        for path in ("/api/workspace", f"/api/orders/{first['id']}"):
+            self.assertEqual(self.client.get(path, headers=review).status_code, 401)
+        self.assertEqual(self.client.post(f"/api/orders/{first['id']}/withdraw", headers=review,
+                                          json={"revision": shared["revision"]}).status_code, 401)
         payload = {"revision": shared["revision"], "decision": "approved", "name": "Demo Client"}
+        self.assertEqual(self.client.post("/api/review/decision", headers=review | {"Origin": "https://other.example"},
+                                          json=payload).status_code, 403)
+        self.assertEqual(self.client.post("/api/review/decision", headers={"Authorization": "Bearer " + self.key},
+                                          json=payload).status_code, 404)
         self.assertEqual(self.client.post("/api/review/decision", headers=review, json=payload | {"revision": 1}).status_code, 409)
         with ThreadPoolExecutor(2) as pool:
             outcomes = list(pool.map(lambda _: self.client.post("/api/review/decision", headers=review, json=payload).status_code, range(2)))
@@ -315,7 +324,8 @@ class Workflow(unittest.TestCase):
         errors = []
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
-            agency = browser.new_context(viewport={"width": 1440, "height": 960})
+            agency = browser.new_context(viewport={"width": 1440, "height": 900},
+                                         permissions=["clipboard-read", "clipboard-write"])
             page = agency.new_page()
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(draft["draft_url"])
@@ -323,6 +333,7 @@ class Workflow(unittest.TestCase):
             page.get_by_role("button", name="Sign in").click()
             expect(page.get_by_role("heading", name="Northstar Customer Portal")).to_be_visible()
             expect(page.locator("#detail")).to_contain_text("$1,200.00")
+            expect(page.get_by_role("button", name="Share saved revision")).to_be_in_viewport()
             page.get_by_label("Estimated hours").fill("10")
             page.get_by_label("Deliverables", exact=True).fill("Export date, customer, status and totals.")
             expect(page.get_by_role("button", name="Share saved revision")).to_be_disabled()
@@ -332,8 +343,25 @@ class Workflow(unittest.TestCase):
             expect(page.locator("#detail")).to_contain_text("$1,000.00")
             expect(page.get_by_label("Estimated hours")).to_have_value("10")
             page.get_by_role("button", name="Share saved revision").click()
-            expect(page.get_by_label("Client review link")).to_be_visible()
-            review_link = page.get_by_label("Client review link").input_value()
+            expect(page.get_by_role("button", name="Copy link")).to_be_visible()
+            expect(page.get_by_label("Client review link")).to_be_hidden()
+            self.assertEqual(page.locator("#review-link").input_value(), "")
+            page.get_by_role("button", name="Copy link").click()
+            expect(page.locator("#notice")).to_have_text("Client review link copied.")
+            review_link = page.evaluate("navigator.clipboard.readText()")
+            token = urlsplit(review_link).fragment
+            self.assertTrue(token)
+            self.assertNotIn(token, page.content())
+            page.get_by_role("button", name="Show link").click()
+            expect(page.get_by_label("Client review link")).to_have_value(review_link)
+            page.get_by_role("button", name="Hide link").click()
+            self.assertEqual(page.locator("#review-link").input_value(), "")
+            with agency.expect_page() as opened:
+                page.get_by_role("button", name="Open client review").click()
+            popup = opened.value
+            popup.wait_for_url(review_link)
+            self.assertTrue(popup.evaluate("window.opener === null"))
+            popup.close()
             reviewer = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
             review = reviewer.new_page()
             review.on("pageerror", lambda error: errors.append(str(error)))
@@ -344,21 +372,81 @@ class Workflow(unittest.TestCase):
             if screenshots:
                 target = Path(screenshots)
                 target.mkdir(parents=True, exist_ok=True)
-                mask = [page.get_by_label("Client review link")]
-                page.screenshot(path=target / "workspace-desktop.png", full_page=True, mask=mask, mask_color="#d6e1de")
+                page.screenshot(path=target / "workspace-desktop.png", full_page=True)
                 review.screenshot(path=target / "client-review-mobile.png", full_page=True)
                 page.set_viewport_size({"width": 390, "height": 844})
-                page.screenshot(path=target / "workspace-mobile.png", full_page=True, mask=mask, mask_color="#d6e1de")
+                page.screenshot(path=target / "workspace-mobile.png", full_page=True)
             review.get_by_label("Your name").fill("Demo Client")
             review.get_by_role("button", name="Approve this revision").click()
             expect(review.get_by_text("Approved by Demo Client")).to_be_visible()
             page.get_by_role("button", name="Refresh").click()
-            expect(page.locator("#detail")).to_contain_text("Client approved")
+            expect(page.locator("#activity")).to_contain_text("Client approved")
             expect(page.locator("#approved-total")).to_have_text("$1,000.00")
             self.assertEqual(reviewer.request.get(self.base + "/api/workspace").status, 401)
             for tab in (page, review):
                 self.assertTrue(tab.evaluate("document.documentElement.scrollWidth === innerWidth"))
             self.assertFalse(errors)
+            browser.close()
+
+    def test_browser_search_and_unsaved_navigation(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        original = self.draft(self.fixture() | {"title": "Navigation source"})
+        target = self.draft(self.fixture() | {"title": "Navigation target"})
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(original["draft_url"])
+            password = page.get_by_label("Workspace password")
+            password.fill(self.password)
+            password.press("Enter")
+            title = page.get_by_role("heading", name="Navigation source")
+            expect(title).to_be_visible()
+            search = page.get_by_role("searchbox")
+            search.fill("does not exist")
+            expect(page.get_by_text("No matching change orders.")).to_be_visible()
+            search.fill(target["id"].lower())
+            expect(page.locator("#orders li")).to_have_count(1)
+            hours = page.get_by_label("Estimated hours")
+            hours.fill("9")
+            link = page.get_by_role("link", name="Navigation target")
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            link.press("Enter")
+            expect(title).to_be_visible()
+            expect(hours).to_have_value("9")
+            page.once("dialog", lambda dialog: dialog.accept())
+            link.press("Enter")
+            destination = page.get_by_role("heading", name="Navigation target")
+            expect(destination).to_be_focused()
+            expect(hours).to_have_value("12")
+            expect(page.get_by_role("button", name="Save changes")).to_be_disabled()
+            for width in (320, 768, 1440):
+                page.set_viewport_size({"width": width, "height": 844})
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth === innerWidth"), width)
+            browser.close()
+
+    def test_browser_review_changes_and_revocation(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        self.login()
+        shared, auth = self.share(self.draft())
+        token = auth["Authorization"].removeprefix("Bearer ")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(self.base + "/review/" + token)
+            expect(page.get_by_text("$1,200.00")).to_be_visible()
+            page.get_by_label("Your name").fill("Demo Client")
+            page.locator(".optional-note summary").press("Enter")
+            page.get_by_label("Note (optional)").fill("Limit the export to this month.")
+            page.get_by_role("button", name="Request changes").click()
+            expect(page.get_by_text("Changes requested by Demo Client")).to_be_visible()
+            expect(page.get_by_text("Limit the export to this month.")).to_be_visible()
+            expect(page.get_by_role("button", name="Approve this revision")).to_be_hidden()
+            self.data(self.agency.post(f"/api/orders/{shared['id']}/withdraw", json={"revision": shared["revision"]}))
+            page.reload()
+            expect(page.get_by_role("heading", name="Review unavailable")).to_be_visible()
+            expect(page.get_by_text("Ask the agency for the current review link.")).to_be_visible()
             browser.close()
 
 

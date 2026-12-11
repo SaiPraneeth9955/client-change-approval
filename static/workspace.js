@@ -1,20 +1,82 @@
-import { api, byId, days, money, node, notice, run, statuses } from "./ui.js";
+import { api, byId, days, money, node, notice, run, statusBadge } from "./ui.js";
 
 const workspace = byId("workspace");
 const login = byId("login");
 const details = byId("detail-body");
-let project;
+const detailTitle = byId("detail-title");
+const search = byId("order-search");
+let orders = [];
 let selected;
+let selectedHash = "";
 let loadNumber = 0;
+let dirty = false;
+let mutating = false;
+
+function preventUnload(event) {
+  event.preventDefault();
+  event.returnValue = "";
+}
+
+function setDirty(value) {
+  dirty = value;
+  if (value) window.addEventListener("beforeunload", preventUnload);
+  else window.removeEventListener("beforeunload", preventUnload);
+}
+
+function mayLeaveDraft() {
+  return !mutating && (!dirty || window.confirm("Discard unsaved changes?"));
+}
 
 function showLogin() {
   loadNumber += 1;
+  setDirty(false);
+  orders = [];
+  selected = undefined;
+  search.value = "";
+  for (const id of ["orders", "detail-body", "evidence", "activity"]) byId(id).replaceChildren();
   workspace.hidden = true;
   byId("logout").hidden = true;
+  byId("loading").hidden = true;
   login.hidden = false;
 }
 
-async function loadWorkspace() {
+document.querySelector(".skip").addEventListener("click", (event) => {
+  event.preventDefault();
+  byId("main").focus();
+});
+
+function renderQueue() {
+  const term = search.value.trim().toLowerCase();
+  const matches = orders.filter((order) => `${order.title} ${order.id}`.toLowerCase().includes(term));
+  byId("order-count").textContent = term ? `${matches.length} of ${orders.length}` : orders.length;
+  byId("empty-orders").hidden = orders.length > 0;
+  byId("no-results").hidden = !term || matches.length > 0;
+  search.disabled = orders.length === 0;
+  byId("orders").replaceChildren(...matches.map((order) => {
+    const item = node("li", null);
+    const link = node("a", null, { href: `#${order.id}` });
+    if (order.id === selected) link.setAttribute("aria-current", "true");
+    const meta = node("span", null, { class: "queue-meta" });
+    meta.append(statusBadge(order.status), node("span", money(order.amount_cents, order.currency), { class: "amount" }));
+    link.append(node("span", order.id, { class: "reference" }), node("strong", order.title), meta);
+    link.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (order.id === selected) {
+        detailTitle.focus();
+        return;
+      }
+      if (!mayLeaveDraft()) return;
+      setDirty(false);
+      if (location.hash === link.hash) run(null, () => loadWorkspace(true));
+      else location.hash = order.id;
+    });
+    item.append(link);
+    return item;
+  }));
+}
+
+async function loadWorkspace(focusDetail = false) {
   const generation = ++loadNumber;
   let data;
   try {
@@ -25,37 +87,59 @@ async function loadWorkspace() {
       showLogin();
       return;
     }
+    byId("loading").hidden = true;
     throw error;
   }
   if (generation !== loadNumber) return;
-  project = data.project;
+  const { project } = data;
+  orders = data.orders;
+  const requested = location.hash.slice(1);
+  selected = orders.find(({ id }) => id === requested)?.id ?? orders[0]?.id;
+  selectedHash = selected ? `#${selected}` : "";
+  if (!requested && selected) history.replaceState(null, "", selectedHash);
   login.hidden = true;
+  byId("loading").hidden = true;
   workspace.hidden = false;
   byId("logout").hidden = false;
-  byId("project-code").textContent = `Project ${project.project_code}`;
+  byId("project-code").textContent = project.project_code;
   byId("project-title").textContent = project.project_name;
   byId("project-client").textContent = project.client;
-  const total = data.orders.filter(({ status }) => status === "approved").reduce((sum, order) => sum + order.amount_cents, 0);
+  const total = orders.filter(({ status }) => status === "approved").reduce((sum, order) => sum + order.amount_cents, 0);
   byId("approved-total").textContent = money(total, project.currency);
-  byId("scope-meta").textContent = `Version ${project.scope_version} · ${money(project.rate_cents, project.currency)}/hour`;
+  byId("scope-meta").textContent = `v${project.scope_version} · ${money(project.rate_cents, project.currency)}/hr`;
   byId("clauses").replaceChildren(...Object.entries(project.clauses).flatMap(([id, description]) => [node("dt", `Clause ${id}`), node("dd", description)]));
 
-  const requested = location.hash.slice(1);
-  selected = data.orders.find(({ id }) => id === requested)?.id ?? data.orders[0]?.id;
-  byId("empty-orders").hidden = data.orders.length > 0;
-  byId("orders").replaceChildren(...data.orders.map((order) => {
-    const item = node("li", null);
-    const link = node("a", null, { href: `#${order.id}` });
-    if (order.id === selected) link.setAttribute("aria-current", "true");
-    link.append(node("strong", order.title), node("span", `${statuses[order.status]} · ${money(order.amount_cents, order.currency)}`));
-    item.append(link);
-    return item;
-  }));
-  details.replaceChildren();
-  byId("detail-title").textContent = selected ? "Loading change order…" : "No change orders yet";
-  if (!selected) return;
-  const order = await api(`/api/orders/${selected}`);
-  if (generation === loadNumber) renderOrder(order);
+  renderQueue();
+  setDirty(false);
+  if (!selected || focusDetail) {
+    details.replaceChildren();
+    byId("order-ref").hidden = true;
+    byId("order-status").replaceChildren();
+    byId("progress").replaceChildren();
+    byId("evidence").hidden = true;
+    byId("activity").hidden = true;
+  }
+  if (!selected) {
+    detailTitle.textContent = "No change orders yet";
+    const guide = node("ol", null, { class: "empty-guide" });
+    guide.append(node("li", `Ask Claude to check scope for ${project.project_code} and create a priced draft.`),
+      node("li", "Refresh the list to open and edit the draft."),
+      node("li", "Share a saved revision to collect a client decision."));
+    details.append(guide);
+    return;
+  }
+  if (focusDetail || !details.childElementCount) detailTitle.textContent = "Loading change order…";
+  try {
+    const order = await api(`/api/orders/${selected}`);
+    if (generation === loadNumber) {
+      renderOrder(order);
+      if (focusDetail) detailTitle.focus();
+    }
+  } catch (error) {
+    if (generation !== loadNumber) return;
+    if (error.status === 401) showLogin();
+    else throw error;
+  }
 }
 
 function fact(label, value) {
@@ -72,96 +156,167 @@ function field(form, label, name, value, attributes = {}, tag = "input") {
   return input;
 }
 
-function button(label, action, primary = false) {
-  const control = node("button", label, { type: "button", class: primary ? "primary" : "" });
+function button(label, action, attributes = {}) {
+  const control = node("button", label, { type: "button", ...attributes });
   control.addEventListener("click", () => run(control, action));
   return control;
 }
 
-async function change(path, method, data, message) {
-  await api(path, method, data);
-  await loadWorkspace();
-  notice(message);
+async function change(path, method, data, message, form) {
+  if (mutating) return;
+  mutating = true;
+  const controls = [...(form?.elements ?? [])].filter((element) => !element.disabled);
+  controls.forEach((element) => { element.disabled = true; });
+  try {
+    await api(path, method, data);
+    setDirty(false);
+    await loadWorkspace();
+    if (!workspace.hidden) {
+      notice(message);
+      detailTitle.focus({ preventScroll: true });
+    }
+  } catch (error) {
+    if (error.status === 401) showLogin();
+    throw error;
+  } finally {
+    controls.forEach((element) => { element.disabled = false; });
+    mutating = false;
+  }
 }
 
 function editForm(order, path) {
-  const form = node("form", null);
-  form.append(node("h3", "Edit draft"));
+  const form = node("form", null, { class: "edit-form" });
+  form.append(node("h3", "Draft terms"));
   const title = field(form, "Title", "title", order.title, { minlength: 3, maxlength: 120 });
-  const deliverables = field(form, "Deliverables", "deliverables", order.deliverables, { rows: 4, minlength: 3, maxlength: 3000 }, "textarea");
+  const deliverables = field(form, "Deliverables", "deliverables", order.deliverables, { rows: 3, minlength: 3, maxlength: 3000 }, "textarea");
   const estimate = node("div", null, { class: "estimate" });
   const hoursGroup = node("div", null);
   const daysGroup = node("div", null);
   const hours = field(hoursGroup, "Estimated hours", "hours", order.hours, { type: "number", min: 1, max: 1000, step: 1 });
   const extraDays = field(daysGroup, "Additional days", "days", order.days, { type: "number", min: 0, max: 365, step: 1 });
   estimate.append(hoursGroup, daysGroup);
-  const draftPrice = node("output", "", { for: hours.id });
-  const updateEstimate = () => {
-    draftPrice.textContent = hours.validity.valid ? `Estimated fee: ${money(hours.valueAsNumber * order.rate_cents, order.currency)}` : "";
-  };
-  hours.addEventListener("input", updateEstimate);
-  updateEstimate();
-  const save = node("button", "Save changes", { class: "primary", type: "submit" });
-  const share = button("Share saved revision", () => change(path + "/share", "POST", { revision: order.revision }, "Revision shared. Copy the client review link below."));
+  const price = node("output", "", { for: hours.id, class: "amount" });
+  const breakdown = node("div", null, { class: "pricing" });
+  const priceLabel = node("span", "Saved fee");
+  breakdown.append(priceLabel, price, node("small", `${money(order.rate_cents, order.currency)} / hour`));
+  const save = node("button", "Save changes", { type: "submit" });
+  const share = button("Share saved revision", () => change(path + "/share", "POST", { revision: order.revision },
+    "Revision shared. The private client link is ready to copy.", form));
   const actions = node("div", null, { class: "actions" });
   actions.append(save, share);
-  form.append(estimate, draftPrice, actions);
-  form.addEventListener("input", () => {
+  const hint = node("p", "", { class: "action-hint", role: "status" });
+  form.append(estimate, breakdown, actions, hint);
+  const update = () => {
     const edited = title.value !== order.title || deliverables.value !== order.deliverables
       || hours.valueAsNumber !== order.hours || extraDays.valueAsNumber !== order.days;
+    setDirty(edited);
+    priceLabel.textContent = edited ? "Estimated fee" : "Saved fee";
+    price.textContent = hours.validity.valid ? money(hours.valueAsNumber * order.rate_cents, order.currency) : "—";
+    save.disabled = !edited;
     share.disabled = edited;
-  });
+    save.classList.toggle("primary", edited);
+    share.classList.toggle("primary", !edited);
+    hint.textContent = edited ? "Unsaved changes. Save before sharing." : "Sharing locks the saved terms for client review.";
+  };
+  form.addEventListener("input", update);
+  update();
   form.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (!dirty || mutating) return;
     run(save, () => change(path, "PUT", {
       revision: order.revision, title: title.value, deliverables: deliverables.value,
       hours: hours.valueAsNumber, days: extraDays.valueAsNumber,
-    }, "Changes saved."));
+    }, "Changes saved.", form));
   });
   return form;
 }
 
-function renderOrder(order) {
-  const path = `/api/orders/${order.id}`;
-  byId("detail-title").textContent = order.title;
-  const facts = node("dl", null, { class: "facts" });
-  facts.append(fact("Status", statuses[order.status]), fact("Fee", money(order.amount_cents, order.currency)), fact("Schedule", days(order.days)));
-  const evidence = node("section", null, { class: "evidence" });
-  evidence.append(node("h3", `Scope v${order.scope_version} · Clause ${order.clause_id}`), node("p", order.clause_text), node("p", order.rationale, { class: "preserve" }));
-  details.replaceChildren(node("p", `${order.id} · Revision ${order.revision}`), facts,
-    node("h3", "Original request"), node("p", order.request_text, { class: "preserve" }), evidence);
-  if (order.status === "draft") {
-    details.append(editForm(order, path));
-  } else {
-    details.append(node("h3", "Deliverables"), node("p", order.deliverables, { class: "preserve" }));
-  }
-  if (order.review_url) {
-    const link = node("input", null, { id: "review-link", readonly: "", type: "url", value: order.review_url });
-    const actions = node("div", null, { class: "actions" });
-    actions.append(node("a", "Open client review", { href: order.review_url, target: "_blank", rel: "noopener noreferrer" }));
-    if (navigator.clipboard) {
-      actions.append(button("Copy link", async () => {
-        await navigator.clipboard.writeText(link.value);
-        notice("Client review link copied.");
-      }));
+function reviewActions(order, path) {
+  const section = node("section", null, { class: "review-actions" });
+  const actions = node("div", null, { class: "actions" });
+  const masked = node("p", "Hidden by default", { class: "private-link" });
+  const toggle = node("button", "Show link", { type: "button", "aria-expanded": "false", "aria-controls": "review-link" });
+  const field = node("input", null, { id: "review-link", readonly: "", type: "url", "aria-label": "Client review link", hidden: "" });
+  const reveal = (visible) => {
+    field.hidden = !visible;
+    field.value = visible ? order.review_url : "";
+    toggle.textContent = visible ? "Hide link" : "Show link";
+    toggle.setAttribute("aria-expanded", String(visible));
+    masked.hidden = visible;
+  };
+  toggle.addEventListener("click", () => reveal(field.hidden));
+  actions.append(button("Copy link", async () => {
+    try {
+      await navigator.clipboard.writeText(order.review_url);
+      notice("Client review link copied.");
+    } catch {
+      reveal(true);
+      field.focus();
+      field.select();
+      notice("Clipboard unavailable. Copy the selected private link.", true);
     }
-    if (order.status === "shared" || order.status === "changes_requested") {
-      actions.append(button("Reopen as draft", async () => {
-        if (window.confirm("Reopen this order and deactivate the current review link?")) {
-          await change(path + "/withdraw", "POST", { revision: order.revision }, "Order reopened. The previous link is inactive.");
-        }
-      }));
-    }
-    details.append(node("label", "Client review link", { for: link.id }), link, actions);
+  }, { class: "primary" }), button("Open client review", () => {
+    window.open(order.review_url, "_blank", "noopener,noreferrer");
+  }), toggle);
+  if (order.status === "shared" || order.status === "changes_requested") {
+    actions.append(button("Reopen as draft", async () => {
+      if (window.confirm("Reopen this order and deactivate the current review link?")) {
+        await change(path + "/withdraw", "POST", { revision: order.revision }, "Order reopened. The previous link is inactive.");
+      }
+    }, { class: "quiet" }));
   }
+  section.append(node("h3", "Private client review"), masked, field, actions);
+  return section;
+}
+
+function renderProgress(status) {
+  const step = { draft: 0, shared: 1, approved: 2, changes_requested: 2 }[status];
+  const list = node("ol", null, { class: "progress", "aria-label": "Review progress" });
+  for (const [index, label] of ["Draft terms", "Client review", "Decision"].entries()) {
+    const item = node("li", label);
+    if (index === step) item.setAttribute("aria-current", "step");
+    if (index < step) item.classList.add("complete");
+    list.append(item);
+  }
+  byId("progress").replaceChildren(list);
+}
+
+function renderContext(order) {
+  const evidence = byId("evidence");
+  const activity = byId("activity");
+  const request = node("details", null, { class: "original-request" });
+  request.append(node("summary", "Original request"), node("p", order.request_text, { class: "preserve" }));
+  evidence.replaceChildren(node("h3", "Scope evidence"), node("p", `Clause ${order.clause_id} · Scope v${order.scope_version}`, { class: "reference" }),
+    node("p", order.clause_text), node("p", order.rationale, { class: "preserve rationale" }), request);
   const list = node("ol", null, { class: "history" });
   for (const event of order.events) {
     const item = node("li", null);
-    const timestamp = new Date(event.created_at).toLocaleString();
-    item.append(node("strong", event.action), node("div", `${event.actor} · Revision ${event.revision} · ${timestamp}`), node("small", event.detail));
+    const timestamp = new Date(event.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    item.append(node("strong", event.action), node("span", `${event.actor} · Rev ${event.revision}`),
+      node("time", timestamp, { datetime: event.created_at }), node("small", event.detail));
     list.append(item);
   }
-  details.append(node("h3", "Activity history"), list);
+  activity.replaceChildren(node("h3", "Activity history"), list);
+  evidence.hidden = false;
+  activity.hidden = false;
+}
+
+function renderOrder(order) {
+  const path = `/api/orders/${order.id}`;
+  detailTitle.textContent = order.title;
+  byId("order-ref").textContent = `${order.id} / REVISION ${order.revision}`;
+  byId("order-ref").hidden = false;
+  byId("order-status").replaceChildren(statusBadge(order.status));
+  renderProgress(order.status);
+  if (order.status === "draft") {
+    details.replaceChildren(editForm(order, path));
+  } else {
+    const facts = node("dl", null, { class: "facts" });
+    facts.append(fact("Locked fee", money(order.amount_cents, order.currency)), fact("Schedule impact", days(order.days)));
+    details.replaceChildren(facts, node("h3", "Shared deliverables"), node("p", order.deliverables, { class: "preserve" }));
+    if (order.review_url) details.append(reviewActions(order, path));
+  }
+  renderContext(order);
 }
 
 byId("login-form").addEventListener("submit", (event) => {
@@ -170,21 +325,36 @@ byId("login-form").addEventListener("submit", (event) => {
     const password = byId("password");
     await api("/api/login", "POST", { password: password.value });
     password.value = "";
-    await loadWorkspace();
-    notice();
+    await loadWorkspace(true);
+    if (!workspace.hidden) notice();
   });
 });
 byId("logout").addEventListener("click", (event) => run(event.currentTarget, async () => {
+  if (!mayLeaveDraft()) return;
   await api("/api/logout", "POST", {});
   showLogin();
+  byId("password").focus();
   notice("Signed out.");
 }));
 byId("refresh").addEventListener("click", (event) => run(event.currentTarget, async () => {
-  await loadWorkspace();
+  if (!mayLeaveDraft()) return;
+  details.inert = true;
+  try {
+    await loadWorkspace();
+  } finally {
+    details.inert = false;
+  }
   if (!workspace.hidden) notice("Change orders refreshed.");
 }));
-window.addEventListener("hashchange", () => run(null, async () => {
+search.addEventListener("input", renderQueue);
+window.addEventListener("hashchange", (event) => run(null, async () => {
+  const hash = new URL(event.newURL).hash;
+  if (hash === "#main" || (selected && hash === selectedHash)) return;
+  if (!mayLeaveDraft()) {
+    history.replaceState(null, "", location.pathname + location.search + selectedHash);
+    return;
+  }
   notice();
-  await loadWorkspace();
+  await loadWorkspace(true);
 }));
 run(null, loadWorkspace);
