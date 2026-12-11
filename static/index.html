@@ -31,6 +31,10 @@
       <p class="entrance-note">Clients use their private review link to open a shared revision.</p>
     </section>
     <div id="workspace" hidden>
+      <div class="project-tools">
+        <div class="project-select"><label for="project-select">Project</label><select id="project-select"></select></div>
+        <div class="project-buttons"><button type="button" id="project-edit">Project settings</button><button type="button" class="primary" id="project-new">New project</button></div>
+      </div>
       <header class="project-heading">
         <div><p class="eyebrow" id="project-code"></p><h1 id="project-title"></h1><p id="project-client"></p></div>
         <div class="metric"><div><span>Approved to bill</span><small>Client approval only · No payments tracked</small></div><strong id="approved-total"></strong></div>
@@ -63,5 +67,27 @@
       </div>
     </div>
   </main>
+  <dialog id="project-dialog" aria-labelledby="project-dialog-title">
+    <form id="project-form" class="project-form">
+      <header class="project-dialog-heading"><div><p class="eyebrow" id="project-version"></p><h2 id="project-dialog-title">Project settings</h2></div><button type="button" id="project-cancel" class="quiet">Cancel</button></header>
+      <div class="project-form-body">
+      <div class="project-fields">
+        <div id="project-code-field"><label for="config-code">Project code</label><input id="config-code" name="project_code" required minlength="3" maxlength="32" pattern="[A-Z0-9][A-Z0-9_\-]{2,31}" placeholder="e.g. SITE-02" autocomplete="off"></div>
+        <div><label for="config-name">Project name</label><input id="config-name" name="project_name" required minlength="2" maxlength="120"></div>
+        <div><label for="config-client">Client name</label><input id="config-client" name="client" required minlength="2" maxlength="120"></div>
+        <div><label for="config-rate">Hourly rate (USD)</label><input id="config-rate" name="rate" required inputmode="decimal" pattern="[0-9]{1,6}(\.[0-9]{1,2})?" placeholder="e.g. 150.00"></div>
+      </div>
+      <fieldset class="scope-fields"><legend>Agreed scope</legend>
+        <p>Give each inclusion or exclusion its own clause ID. Claude uses these IDs when creating drafts.</p>
+        <div id="scope-fields"></div>
+        <button type="button" id="add-clause">Add clause</button>
+      </fieldset>
+      </div>
+      <footer class="project-dialog-footer">
+        <p id="project-form-message" role="status" aria-live="polite"></p>
+        <button type="submit" class="primary" id="project-save">Save project</button>
+      </footer>
+    </form>
+  </dialog>
 </body>
 </html>
