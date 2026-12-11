@@ -1,10 +1,14 @@
 import { api, byId, days, money, node, notice, run, statusBadge } from "./ui.js";
 
+import { openProjectSettings } from "./project-settings.js";
+
 const workspace = byId("workspace");
 const login = byId("login");
 const details = byId("detail-body");
 const detailTitle = byId("detail-title");
 const search = byId("order-search");
+const projectSelect = byId("project-select");
+let project;
 let orders = [];
 let selected;
 let selectedHash = "";
@@ -31,6 +35,8 @@ function showLogin() {
   loadNumber += 1;
   setDirty(false);
   orders = [];
+  project = undefined;
+  projectSelect.replaceChildren();
   selected = undefined;
   search.value = "";
   for (const id of ["orders", "detail-body", "evidence", "activity"]) byId(id).replaceChildren();
@@ -78,9 +84,12 @@ function renderQueue() {
 
 async function loadWorkspace(focusDetail = false) {
   const generation = ++loadNumber;
+  const params = new URLSearchParams(location.search);
+  const requested = location.hash.slice(1);
+  if (!params.has("project") && requested.startsWith("CO-")) params.set("order", requested);
   let data;
   try {
-    data = await api("/api/workspace");
+    data = await api(`/api/workspace?${params}`);
   } catch (error) {
     if (generation !== loadNumber) return;
     if (error.status === 401) {
@@ -91,9 +100,12 @@ async function loadWorkspace(focusDetail = false) {
     throw error;
   }
   if (generation !== loadNumber) return;
-  const { project } = data;
+  project = data.project;
+  projectSelect.replaceChildren(...data.projects.map(({ project_code, project_name }) => (
+    node("option", `${project_name} · ${project_code}`, { value: project_code })
+  )));
+  projectSelect.value = project.project_code;
   orders = data.orders;
-  const requested = location.hash.slice(1);
   selected = orders.find(({ id }) => id === requested)?.id ?? orders[0]?.id;
   selectedHash = selected ? `#${selected}` : "";
   if (!requested && selected) history.replaceState(null, "", selectedHash);
@@ -347,6 +359,49 @@ byId("refresh").addEventListener("click", (event) => run(event.currentTarget, as
   if (!workspace.hidden) notice("Change orders refreshed.");
 }));
 search.addEventListener("input", renderQueue);
+
+function navigateProject(code) {
+  const url = new URL(location.href);
+  url.searchParams.set("project", code);
+  url.hash = "";
+  history.replaceState(null, "", url);
+}
+
+projectSelect.addEventListener("change", () => run(null, async () => {
+  if (!mayLeaveDraft()) {
+    projectSelect.value = project.project_code;
+    return;
+  }
+  notice();
+  search.value = "";
+  setDirty(false);
+  navigateProject(projectSelect.value);
+  details.inert = true;
+  byId("project-edit").disabled = true;
+  try {
+    await loadWorkspace(true);
+  } finally {
+    details.inert = false;
+    byId("project-edit").disabled = false;
+  }
+}));
+
+async function projectSaved(stored, existing) {
+  if (!existing) {
+    search.value = "";
+    navigateProject(stored.project_code);
+  }
+  setDirty(false);
+  await loadWorkspace(!existing);
+  notice(existing ? `Project settings saved · Scope v${stored.scope_version}.` : "Project created.");
+}
+
+byId("project-new").addEventListener("click", () => {
+  if (mayLeaveDraft()) openProjectSettings(null, projectSaved);
+});
+byId("project-edit").addEventListener("click", () => {
+  if (project && mayLeaveDraft()) openProjectSettings(project, projectSaved);
+});
 window.addEventListener("hashchange", (event) => run(null, async () => {
   const hash = new URL(event.newURL).hash;
   if (hash === "#main" || (selected && hash === selectedHash)) return;

@@ -18,6 +18,7 @@ export PUBLIC_BASE_URL=http://127.0.0.1:3000
 Open `/workspace` to sign in. `/health` checks the database connection. MCP Streamable HTTP uses `/mcp`.
 
 - [Deployment, reviewer connection, and demo prompt](docs/deployment.md)
+- [Project configuration, migration and verification](docs/projects.md)
 - [Architecture, state transitions, and security limits](docs/architecture.md)
 - [Acceptance evidence and founder pitch](docs/acceptance.md)
 

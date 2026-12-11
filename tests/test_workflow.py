@@ -236,6 +236,157 @@ class Workflow(unittest.TestCase):
             "revision": renewed["revision"], "decision": "approved", "name": "Demo Client",
         }).status_code, 404)
 
+    def test_legacy_database_migration_is_repeatable(self):
+        self.login()
+        draft = self.draft(self.fixture() | {"title": "Legacy CRM order", "hours": 8})
+        csv = self.draft(self.fixture() | {"title": "Legacy CSV order", "hours": 12})
+        saved = self.data(self.edit(csv))
+        approved, credential = self.share(saved)
+        self.data(self.client.post("/api/review/decision", headers=credential, json={
+            "revision": approved["revision"], "decision": "approved", "name": "Legacy Client",
+        }))
+        ids = (draft["id"], approved["id"])
+
+        def snapshots():
+            with psycopg.connect(self.dsn) as conn:
+                return (
+                    conn.execute("SELECT * FROM change_orders WHERE id IN (%s,%s) ORDER BY id", ids).fetchall(),
+                    conn.execute("SELECT * FROM change_events WHERE change_id IN (%s,%s) ORDER BY id", ids).fetchall(),
+                )
+
+        original = snapshots()
+        self.stop()
+        with psycopg.connect(self.dsn) as conn:
+            conn.execute("DROP INDEX change_orders_project_created_idx")
+            conn.execute("DROP TABLE project_scopes, projects")
+        for _ in range(2):
+            self.start()
+            self.assertEqual(snapshots(), original)
+            scope = self.call("get_active_scope", {"project_code": "DEMO-01"})
+            self.assertEqual(scope["scope_version"], 1)
+            self.assertEqual(scope["rate_cents"], 10000)
+            self.assertIn("CSV exports", scope["clauses"]["2.3"])
+            review = self.data(self.client.get("/api/review", headers=credential))
+            self.assertEqual((review["status"], review["revision"], review["amount_cents"]), ("approved", 2, 100000))
+            self.stop()
+        self.start()
+
+    def test_project_configuration_and_versioned_pricing(self):
+        code = "AUDIT-02"
+        config = {
+            "project_name": "Analytics Refresh", "client": "Harbor Studio", "rate_cents": 18750,
+            "scope_clauses": [
+                {"id": "A", "kind": "Included", "text": "Standard reporting charts."},
+                {"id": "B", "kind": "Excluded", "text": "Warehouse export integration."},
+            ],
+        }
+        self.assertEqual(self.client.post("/api/projects", json=config | {"project_code": code}).status_code, 401)
+        self.login()
+        invalid = config | {"scope_clauses": config["scope_clauses"] * 2, "project_code": code}
+        self.assertEqual(self.agency.post("/api/projects", json=invalid).status_code, 422)
+        self.assertEqual(self.agency.post("/api/projects", json=config | {
+            "project_code": code, "rate_cents": "18750",
+        }).status_code, 422)
+        created = self.data(self.agency.post("/api/projects", json=config | {"project_code": code}), 201)
+        self.assertEqual(created["scope_version"], 1)
+        self.assertEqual(self.agency.post("/api/projects", json=config | {"project_code": code}).status_code, 409)
+        self.assertEqual(self.agency.get("/api/workspace?project=MISSING").status_code, 404)
+        self.call("get_active_scope", {"project_code": "MISSING"}, error="Unknown project")
+        fixture = self.fixture() | {"project_code": code, "clause_id": "B", "hours": 8}
+        self.call("create_change_draft", {"draft": fixture | {"project_code": "MISSING"}}, error="Unknown project")
+        first = self.draft(fixture)
+        self.assertEqual(first["amount_cents"], 150000)
+        approved, credential = self.share(first)
+        self.data(self.client.post("/api/review/decision", headers=credential, json={
+            "revision": approved["revision"], "decision": "approved", "name": "Project Client",
+        }))
+        new_config = config | {
+            "scope_version": 1, "project_name": "Analytics Platform", "client": "Harbor Group",
+            "rate_cents": 25025, "scope_clauses": [{"id": "B", "kind": "Included", "text": "Updated scope terms."}],
+        }
+        path = f"/api/projects/{code}"
+        self.assertEqual(self.client.put(path, json=new_config, headers=credential).status_code, 401)
+        revision = self.data(self.agency.put(path, json=new_config))
+        self.assertEqual(revision["scope_version"], 2)
+        self.assertEqual(self.agency.put(path, json=new_config).status_code, 409)
+        self.assertEqual(self.data(self.agency.put(path, json=new_config | {"scope_version": 2}))["scope_version"], 2)
+        old = self.data(self.agency.get(f"/api/orders/{first['id']}"))
+        self.assertEqual((old["scope_version"], old["amount_cents"], old["status"]), (1, 150000, "approved"))
+        self.assertEqual(old["clause_text"], "Excluded: Warehouse export integration.")
+        review = self.data(self.client.get("/api/review", headers=credential))
+        self.assertEqual((review["project"], review["client"], review["amount_cents"]), ("Analytics Refresh", "Harbor Studio", 150000))
+        scope = self.call("get_active_scope", {"project_code": code})
+        self.assertEqual((scope["scope_version"], scope["rate_cents"], scope["rate_code"]), (2, 25025, "DEV-USD"))
+        self.call("create_change_draft", {"draft": fixture | {"request_ref": "stale-ref"}}, error="Scope has changed")
+        self.call("create_change_draft", {"draft": fixture | {"scope_version": 2, "clause_id": "A"}}, error="Unknown scope clause")
+        latest = self.draft(fixture | {"scope_version": 2, "request_ref": "newer-ref"})
+        self.assertEqual(latest["amount_cents"], 200200)
+        own = self.data(self.agency.get(f"/api/workspace?project={code}"))
+        other = self.data(self.agency.get("/api/workspace?project=DEMO-01"))
+        linked = self.data(self.agency.get(f"/api/workspace?order={latest['id']}"))
+        self.assertEqual({row["id"] for row in own["orders"]}, {first["id"], latest["id"]})
+        self.assertTrue(all(row["project_code"] == "DEMO-01" for row in other["orders"]))
+        self.assertEqual(linked["project"]["project_code"], code)
+        self.assertSetEqual({item["project_code"] for item in own["projects"]}, {"DEMO-01", code})
+
+    def test_project_ui_desktop_and_mobile(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.goto(self.base + "/workspace")
+            password = page.get_by_label("Workspace password")
+            password.fill(self.password)
+            password.press("Enter")
+            page.get_by_role("button", name="New project").click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_label("Project code").fill("SITE-03")
+            dialog.get_by_label("Project name").fill("Fieldwork Portal")
+            dialog.get_by_label("Client name").fill("Fieldwork Studio")
+            dialog.get_by_label("Hourly rate").fill("162.50")
+            dialog.get_by_label("Clause ID").fill("OUT-1")
+            dialog.get_by_label("Type", exact=True).select_option("Excluded")
+            dialog.get_by_label("Clause description").fill("External API integrations.")
+            target = os.getenv("SCREENSHOT_DIR")
+            if target:
+                Path(target).mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=Path(target) / "create-project-desktop.png")
+            dialog.get_by_role("button", name="Create project").click()
+            expect(dialog).to_be_hidden()
+            expect(page.get_by_role("heading", name="Fieldwork Portal")).to_be_visible()
+            expect(page.get_by_role("heading", name="No change orders yet")).to_be_visible()
+            draft = self.draft(self.fixture() | {
+                "project_code": "SITE-03", "clause_id": "OUT-1", "hours": 4, "title": "API integration",
+                "request_text": "Connect the portal to the fieldwork scheduling API.",
+                "rationale": "The agreed scope excludes external API integrations.",
+                "deliverables": "Show upcoming appointments in the portal with a read-only integration.",
+            })
+            page.goto(draft["draft_url"])
+            expect(page.get_by_role("heading", name="API integration")).to_be_visible()
+            expect(page.locator("#detail")).to_contain_text("$650.00")
+            if target:
+                page.screenshot(path=Path(target) / "multi-project-desktop.png")
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.get_by_role("button", name="Project settings").click()
+            expect(dialog.get_by_label("Hourly rate")).to_have_value("162.50")
+            dialog.get_by_label("Hourly rate").fill("175.00")
+            dialog.get_by_role("button", name="Add clause").click()
+            dialog.get_by_label("Clause ID").last.fill("IN-2")
+            dialog.get_by_label("Clause description").last.fill("Account profile settings.")
+            expect(dialog.get_by_role("button", name="Save settings")).to_be_in_viewport()
+            if target:
+                page.screenshot(path=Path(target) / "configure-project-mobile.png")
+            dialog.get_by_role("button", name="Save settings").click()
+            expect(dialog).to_be_hidden()
+            expect(page.locator("#notice")).to_contain_text("Scope v2")
+            expect(page.locator("#detail")).to_contain_text("$650.00")
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+            page.get_by_label("Project", exact=True).select_option("DEMO-01")
+            expect(page.get_by_role("heading", name="Northstar Customer Portal")).to_be_visible()
+            expect(page.locator("#orders")).not_to_contain_text("API integration")
+            browser.close()
+
     def test_oauth_pkce_token_rotation_and_revocation(self):
         protected = self.data(self.client.get("/.well-known/oauth-protected-resource/mcp"))
         self.assertEqual(protected["resource"], self.base + "/mcp")
