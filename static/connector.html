@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Authorize connector · Client Change Approval</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/connector.js"></script>
+</head>
+<body>
+  <header class="top"><div class="bar"><span class="brand"><span class="mark" aria-hidden="true">✓</span> Client Change Approval</span></div></header>
+  <main class="shell">
+    <section class="panel entrance">
+      <p class="eyebrow">Claude connector</p>
+      <h1>Allow draft access</h1>
+      <p>This grants access to read the synthetic project scope and create change-order drafts. Sharing and client decisions require the application.</p>
+      <p role="status" id="notice"></p>
+      <form id="connector-form" method="post">
+        <label for="connector-key">Demo connector key</label>
+        <input type="password" name="key" id="connector-key" autocomplete="off" required maxlength="512">
+        <button type="submit" class="primary">Authorize connector</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

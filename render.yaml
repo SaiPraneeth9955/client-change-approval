@@ -2,12 +2,14 @@ services:
   - type: web
     name: client-change-approval
     runtime: python
+    healthCheckPath: /health
     plan: free
     region: singapore
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && pip check
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT --no-access-log
-    healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.14"
       - key: DATABASE_URL
         fromDatabase:
           name: client-change-db
